@@ -1,0 +1,30 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Credenciais e arquivos locais
+*.pem
+*.key
+.env
+
+# Ansible
+*.retry
+
+# Sistema
+.DS_Store
+Thumbs.db
+
+# Arquivos de backup
+*.bak
+*.bak-*
+
+# Arquivos locais do Terraform
+terraform.tfstate*
+*.tfvars

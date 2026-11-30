@@ -1,0 +1,286 @@
+---
+- name: Configure PostgreSQL database
+  hosts: db
+  become: true
+
+  vars:
+    db_name: appdb
+    db_user: appuser
+    db_password: "{{ lookup('env', 'APP_DB_PASSWORD') }}"
+
+  tasks:
+    - name: Check database password variable
+      ansible.builtin.assert:
+        that:
+          - db_password | length >= 12
+        fail_msg: "Configure APP_DB_PASSWORD antes de executar o playbook."
+
+    - name: Install PostgreSQL
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - python3-psycopg2
+        state: present
+
+    - name: Allow PostgreSQL remote connections
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql/16/main/postgresql.conf
+        regexp: '^#?listen_addresses\s*='
+        line: "listen_addresses = '*'"
+      notify: Restart PostgreSQL
+
+    - name: Configure PostgreSQL access
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql/16/main/pg_hba.conf
+        line: "host appdb appuser 10.10.20.125/32 scram-sha-256"
+      notify: Restart PostgreSQL
+
+    - name: Check database user
+      ansible.builtin.command:
+        cmd: sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='appuser'"
+      register: db_user_exists
+      changed_when: false
+
+    - name: Create database user
+      ansible.builtin.command:
+        cmd: >-
+          sudo -u postgres psql -c
+          "CREATE USER appuser WITH PASSWORD '{{ db_password }}'"
+      when: db_user_exists.stdout | trim != "1"
+      no_log: true
+
+    - name: Update database user password
+      ansible.builtin.command:
+        cmd: >-
+          sudo -u postgres psql -c
+          "ALTER USER appuser WITH PASSWORD '{{ db_password }}'"
+      when: db_user_exists.stdout | trim == "1"
+      no_log: true
+
+    - name: Check database
+      ansible.builtin.command:
+        cmd: sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='appdb'"
+      register: db_exists
+      changed_when: false
+
+    - name: Create database
+      ansible.builtin.command:
+        cmd: sudo -u postgres createdb -O appuser appdb
+      when: db_exists.stdout | trim != "1"
+
+    - name: Create products table
+      ansible.builtin.command:
+        cmd: >-
+          sudo -u postgres psql -d appdb -c
+          "CREATE TABLE IF NOT EXISTS products (
+          id SERIAL PRIMARY KEY,
+          name VARCHAR(100) NOT NULL,
+          price NUMERIC(10,2) NOT NULL
+          )"
+
+    - name: Grant permissions to appuser
+      ansible.builtin.command:
+        cmd: >-
+          sudo -u postgres psql -d appdb -c
+          "GRANT SELECT ON TABLE products TO appuser;
+          GRANT USAGE, SELECT ON SEQUENCE products_id_seq TO appuser"
+
+    - name: Insert example products
+      ansible.builtin.command:
+        cmd: >-
+          sudo -u postgres psql -d appdb -c
+          "INSERT INTO products (name, price)
+          SELECT 'Notebook', 3500.00
+          WHERE NOT EXISTS (SELECT 1 FROM products WHERE name = 'Notebook');
+          INSERT INTO products (name, price)
+          SELECT 'Mouse', 80.00
+          WHERE NOT EXISTS (SELECT 1 FROM products WHERE name = 'Mouse');"
+      changed_when: false
+
+  handlers:
+    - name: Restart PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted
+
+
+- name: Configure Python application
+  hosts: app
+  become: true
+
+  vars:
+    db_password: "{{ lookup('env', 'APP_DB_PASSWORD') }}"
+
+  tasks:
+    - name: Check database password variable
+      ansible.builtin.assert:
+        that:
+          - db_password | length >= 12
+
+    - name: Install Python dependencies
+      ansible.builtin.apt:
+        name:
+          - python3
+          - python3-venv
+        state: present
+
+    - name: Create application directory
+      ansible.builtin.file:
+        path: /opt/simple-api
+        state: directory
+        mode: "0755"
+
+    - name: Create Python virtual environment
+      ansible.builtin.command:
+        cmd: python3 -m venv /opt/simple-api/venv
+        creates: /opt/simple-api/venv/bin/python
+
+    - name: Install Flask and PostgreSQL driver
+      ansible.builtin.pip:
+        name:
+          - Flask
+          - psycopg2-binary
+        virtualenv: /opt/simple-api/venv
+
+    - name: Create application
+      ansible.builtin.copy:
+        dest: /opt/simple-api/app.py
+        mode: "0644"
+        content: |
+          from flask import Flask, jsonify
+          import psycopg2
+          import os
+
+          app = Flask(__name__)
+
+          def get_connection():
+              return psycopg2.connect(
+                  host="10.10.20.165",
+                  database="appdb",
+                  user="appuser",
+                  password=os.environ["DB_PASSWORD"]
+              )
+
+          @app.route("/")
+          def home():
+              return jsonify({
+                  "message": "API funcionando!",
+                  "project": "Terraform e Ansible"
+              })
+
+          @app.route("/products")
+          def products():
+              conn = get_connection()
+              cur = conn.cursor()
+
+              cur.execute(
+                  "SELECT id, name, price FROM products ORDER BY id"
+              )
+
+              rows = cur.fetchall()
+
+              cur.close()
+              conn.close()
+
+              result = [
+                  {"id": row[0], "name": row[1], "price": float(row[2])}
+                  for row in rows
+              ]
+
+              return jsonify(result)
+
+          if __name__ == "__main__":
+              app.run(host="0.0.0.0", port=8080)
+
+    - name: Create application service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/simple-api.service
+        mode: "0600"
+        content: |
+          [Unit]
+          Description=Simple Python API
+          After=network.target
+
+          [Service]
+          User=root
+          WorkingDirectory=/opt/simple-api
+          Environment="DB_PASSWORD={{ db_password }}"
+          ExecStart=/opt/simple-api/venv/bin/python /opt/simple-api/app.py
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+      no_log: true
+      notify: Restart application
+
+    - name: Start application
+      ansible.builtin.systemd:
+        name: simple-api
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart application
+      ansible.builtin.systemd:
+        name: simple-api
+        state: restarted
+        daemon_reload: true
+
+
+- name: Configure Nginx reverse proxy
+  hosts: proxy
+  become: true
+
+  tasks:
+    - name: Install Nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+
+    - name: Configure reverse proxy
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/simple-api
+        mode: "0644"
+        content: |
+          server {
+              listen 80;
+              server_name _;
+
+              location / {
+                  proxy_pass http://10.10.20.125:8080;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+              }
+          }
+      notify: Restart Nginx
+
+    - name: Enable reverse proxy
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/simple-api
+        dest: /etc/nginx/sites-enabled/simple-api
+        state: link
+      notify: Restart Nginx
+
+    - name: Remove default Nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Restart Nginx
+
+    - name: Validate Nginx configuration
+      ansible.builtin.command:
+        cmd: nginx -t
+      changed_when: false
+
+    - name: Start Nginx
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Restart Nginx
+      ansible.builtin.service:
+        name: nginx
+        state: restarted
