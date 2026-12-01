@@ -2,10 +2,7 @@
 - name: Configure PostgreSQL database
   hosts: db
   become: true
-
   vars:
-    db_name: appdb
-    db_user: appuser
     db_password: "{{ lookup('env', 'APP_DB_PASSWORD') }}"
 
   tasks:
@@ -14,6 +11,7 @@
         that:
           - db_password | length >= 12
         fail_msg: "Configure APP_DB_PASSWORD antes de executar o playbook."
+      no_log: true
 
     - name: Install PostgreSQL
       ansible.builtin.apt:
@@ -21,11 +19,12 @@
           - postgresql
           - python3-psycopg2
         state: present
+        update_cache: true
 
     - name: Allow PostgreSQL remote connections
       ansible.builtin.lineinfile:
         path: /etc/postgresql/16/main/postgresql.conf
-        regexp: '^#?listen_addresses\s*='
+        regexp: "^#?listen_addresses\\s*="
         line: "listen_addresses = '*'"
       notify: Restart PostgreSQL
 
@@ -33,6 +32,7 @@
       ansible.builtin.lineinfile:
         path: /etc/postgresql/16/main/pg_hba.conf
         line: "host appdb appuser 10.10.20.125/32 scram-sha-256"
+        state: present
       notify: Restart PostgreSQL
 
     - name: Check database user
@@ -43,19 +43,14 @@
 
     - name: Create database user
       ansible.builtin.command:
-        cmd: >-
+        cmd: >
           sudo -u postgres psql -c
           "CREATE USER appuser WITH PASSWORD '{{ db_password }}'"
       when: db_user_exists.stdout | trim != "1"
       no_log: true
 
-    - name: Update database user password
-      ansible.builtin.command:
-        cmd: >-
-          sudo -u postgres psql -c
-          "ALTER USER appuser WITH PASSWORD '{{ db_password }}'"
-      when: db_user_exists.stdout | trim == "1"
-      no_log: true
+    # O usuário já existente mantém sua senha atual.
+    # Não executamos ALTER USER em todas as execuções.
 
     - name: Check database
       ansible.builtin.command:
@@ -70,24 +65,26 @@
 
     - name: Create products table
       ansible.builtin.command:
-        cmd: >-
+        cmd: >
           sudo -u postgres psql -d appdb -c
           "CREATE TABLE IF NOT EXISTS products (
           id SERIAL PRIMARY KEY,
           name VARCHAR(100) NOT NULL,
           price NUMERIC(10,2) NOT NULL
           )"
+      changed_when: false
 
     - name: Grant permissions to appuser
       ansible.builtin.command:
-        cmd: >-
+        cmd: >
           sudo -u postgres psql -d appdb -c
           "GRANT SELECT ON TABLE products TO appuser;
           GRANT USAGE, SELECT ON SEQUENCE products_id_seq TO appuser"
+      changed_when: false
 
     - name: Insert example products
       ansible.builtin.command:
-        cmd: >-
+        cmd: >
           sudo -u postgres psql -d appdb -c
           "INSERT INTO products (name, price)
           SELECT 'Notebook', 3500.00
@@ -107,7 +104,6 @@
 - name: Configure Python application
   hosts: app
   become: true
-
   vars:
     db_password: "{{ lookup('env', 'APP_DB_PASSWORD') }}"
 
@@ -116,6 +112,8 @@
       ansible.builtin.assert:
         that:
           - db_password | length >= 12
+        fail_msg: "Configure APP_DB_PASSWORD antes de executar o playbook."
+      no_log: true
 
     - name: Install Python dependencies
       ansible.builtin.apt:
@@ -123,6 +121,7 @@
           - python3
           - python3-venv
         state: present
+        update_cache: true
 
     - name: Create application directory
       ansible.builtin.file:
@@ -153,7 +152,7 @@
 
           app = Flask(__name__)
 
-          def get_connection():
+          def get_db_connection():
               return psycopg2.connect(
                   host="10.10.20.165",
                   database="appdb",
@@ -163,22 +162,14 @@
 
           @app.route("/")
           def home():
-              return jsonify({
-                  "message": "API funcionando!",
-                  "project": "Terraform e Ansible"
-              })
+              return jsonify({"message": "API funcionando!"})
 
           @app.route("/products")
           def products():
-              conn = get_connection()
+              conn = get_db_connection()
               cur = conn.cursor()
-
-              cur.execute(
-                  "SELECT id, name, price FROM products ORDER BY id"
-              )
-
+              cur.execute("SELECT id, name, price FROM products ORDER BY id")
               rows = cur.fetchall()
-
               cur.close()
               conn.close()
 
@@ -192,17 +183,19 @@
           if __name__ == "__main__":
               app.run(host="0.0.0.0", port=8080)
 
+      notify: Restart application
+
     - name: Create application service
       ansible.builtin.copy:
         dest: /etc/systemd/system/simple-api.service
-        mode: "0600"
+        mode: "0644"
         content: |
           [Unit]
           Description=Simple Python API
           After=network.target
 
           [Service]
-          User=root
+          User=ubuntu
           WorkingDirectory=/opt/simple-api
           Environment="DB_PASSWORD={{ db_password }}"
           ExecStart=/opt/simple-api/venv/bin/python /opt/simple-api/app.py
@@ -237,6 +230,7 @@
       ansible.builtin.apt:
         name: nginx
         state: present
+        update_cache: true
 
     - name: Configure reverse proxy
       ansible.builtin.copy:
@@ -245,7 +239,6 @@
         content: |
           server {
               listen 80;
-              server_name _;
 
               location / {
                   proxy_pass http://10.10.20.125:8080;
@@ -276,8 +269,8 @@
     - name: Start Nginx
       ansible.builtin.service:
         name: nginx
-        state: started
         enabled: true
+        state: started
 
   handlers:
     - name: Restart Nginx
